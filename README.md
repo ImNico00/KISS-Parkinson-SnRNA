@@ -2,7 +2,7 @@
 
 Repository containing the implementation of an end-to-end Bioinformatics and Systems Biology pipeline for single-nucleus transcriptomic (`snRNA-seq`) analysis of the **ASAP** (*Aligning Science Across Parkinson's*) cohort and causal reconstruction of **KISS1R**-mediated signaling networks in midbrain dopaminergic neurons.
 
-The pipeline automates the entire computational workflow across 6 modular, reproducible steps: out-of-core ingestion of high-dimensional `.h5ad` datasets, taxonomic annotation via **Allen Institute MapMyCells (HMBA Basal Ganglia)**, demographic and transcriptional profiling, pseudobulk differential expression analysis (**EdgeR**), combinatorial Transcription Factor activity estimation (**DoRothEA / Decoupler**), parallel causal network reconstruction (**OmniPath + Corneto / CARNIVAL**), and internal pathway concordance statistical validation on **PROGENy**.
+The pipeline automates the entire computational workflow across 6 modular, reproducible steps: out-of-core ingestion of high-dimensional `.h5ad` datasets, taxonomic annotation via **Allen Institute MapMyCells (HMBA Basal Ganglia)**, demographic and transcriptional profiling, pseudobulk differential expression analysis (**EdgeR**), pre-specified Transcription Factor consensus estimation and stability auditing (**DoRothEA / Decoupler**), parallel causal network reconstruction (**OmniPath + Corneto / CARNIVAL**), and multi-level network validation combining Two-Step pathway enrichment, topological randomization, and **PROGENy** footprint scoring.
 
 ---
 
@@ -19,25 +19,29 @@ The project implements a modular architecture driven by YAML configuration files
 - **Pseudobulk Differential Expression & GSEA Export (Step 03):**
   - Aggregates raw counts into subject-by-cell-type pseudobulk profiles via `decoupler`, applies QC filtering (`min_cells`, `min_counts`), and runs statistical differential expression modeling in **R (`edgeR` via `rpy2`)** through `pertpy`.
   - Dynamically constructs the design formula from non-constant covariates (`~ age [+ sex] + condition_id`) for the **PD vs Control** contrast, generates Volcano plots, and exports pre-ranked `.rnk` files scored by $\text{sign}(\log_2\text{FC}) \times -\log_{10}(p\text{-value})$ ready for **GSEA / WebGestalt**.
-- **TF Consensus Optimization & Stratification (Step 04):**
-  - Stratifies subjects into `High` vs `Low` groups using two selectable modes (`proxy` to mitigate snRNA-seq sparsity/dropout by combining `KISS1R > 0` with `GNAQ > 0` and at least 3 active proxy markers among `CALB2`, `TH`, `S100B`, `GNRH1`; or `kiss1r` alone).
-  - Estimates Transcription Factor activities on **DoRothEA** regulons (confidence levels `A`, `B`, `C`) across 8 scoring algorithms (`ulm`, `waggr`, `viper`, `aucell`, `gsea`, `gsva`, `mlm`, `zscore`) and performs a combinatorial search over all method subsets ($\ge 3$ methods) to identify the consensus maximizing differentially active TFs (Welch's t-test + Benjamini-Hochberg FDR correction).
+- **Pre-Specified TF Consensus & Stability Audit (Step 04):**
+  - Stratifies subjects into `High` vs `Low` groups using two selectable modes (`proxy` to mitigate snRNA-seq sparsity/dropout by combining `KISS1R > 0` with `GNAQ > 0` and at least 3 active proxy markers among `CALB2`, `TH`, `S100B`, `GNRH1`; or `kiss1r` alone), while also recording alternative stratification thresholds (`STRAT_kiss1r_pure`, `STRAT_proxy_min*`) for sensitivity analysis.
+  - Estimates Transcription Factor activities on **DoRothEA** regulons (confidence levels `A`, `B`, `C`) and evaluates differential activity (Welch's t-test + Benjamini-Hochberg FDR correction) on a **pre-specified primary consensus** (default: `viper + gsea + mlm`, configurable via `step04.yml`) to eliminate post-selection bias, exporting the primary TF measurements for Step 05 (CARNIVAL).
+  - Performs a comprehensive **stability audit** across individual `decoupler` methods, all method combinations (size $\ge$ `min_combo_size`), and alternative stratification configurations, exporting a detailed `TF_Stability_*.csv` table for downstream evaluation in Step 06.
 - **Causal Signaling Network Reconstruction (Step 05):**
-  - Builds a signed, directed human Prior Knowledge Network (PKN) from **OmniPath** (`ARN`, `SIGNOR`, `SignaLink3`, `KEGG`, `ACSN`, `Reactome_SignaLink3`, `Reactome_ProtMapper`).
-  - Solves MILP/LP optimization problems in parallel (`ThreadPoolExecutor`) via **Corneto (`CarnivalFlow`)** with L1 regularization (`lambda_reg`), simulating activation (`KISS1R = +1`) and inhibition (`KISS1R = -1`) perturbations toward the top differential TFs inferred in Step 04.
-- **Internal Pathway & Network Concordance Validation (Step 06):**
-  - Statistically validates **PROGENy** pathway activities and CARNIVAL subnetwork topology across PD patients stratified into `KISS1R-High` vs `KISS1R-Low`, combining parametric and non-parametric tests (Welch's t-test, Mann-Whitney U, Cohen's $d$, Hedges' $g$) with continuous rank correlations (Spearman $\rho$, Kendall $\tau$).
+  - Builds a signed, directed human Prior Knowledge Network (PKN) from **OmniPath** (`ARN`, `SIGNOR`, `SignaLink3`, `KEGG`, `ACSN`, `Reactome_SignaLink3`, `Reactome_ProtMapper`; `post_translational` and `transcriptional` interactions filtered by `consensus_direction`) and exports the PKN node universe and degree table (`OmniPath_PKN_Nodes.csv`) for downstream validation in Step 06.
+  - Automatically discovers Step 04 TF outputs (`TF_Measurements_*.csv` and `TF_Stability_*.csv`), maps TFs to the OmniPath PKN, and applies a controlled fallback strategy (`primary_nominal`, `top_continuous`, or `none`, with optional stability weighting) when strict FDR yields fewer than `min_tfs_for_carnival` (default: `5`), selecting up to `top_tfs` (default: `50`) by `|Measurement|`.
+  - Solves MILP/LP optimization problems in parallel (`ThreadPoolExecutor`) via **Corneto (`CarnivalFlow`)** with L1 regularization (`lambda_reg`), simulating activation (`KISS1R = +1`) and inhibition (`KISS1R = -1`) perturbations, stripping synthetic Corneto boundary edges (`Unknown`, `_*`), and exporting role-annotated active nodes (`Input`, `TF`, `Inferred_Mediator`).
+- **Multi-Level CARNIVAL Network & Pathway Validation (Step 06):**
+  - **Two-Step Pathway Inference (Liu et al., 2019):** Performs hypergeometric Over-Representation Analysis (ORA, Benjamini-Hochberg FDR) on active CARNIVAL `Up` and `Down` nodes against the exact Step 05 OmniPath PKN universe across configurable multi-database collections (`kegg`, `reactome`, `hallmark`, `wikipathways`, `biocarta`, `pid`, `go_bp`, `go_mf`, `go_cc`, `progeny`), followed by permutation-calibrated Pathway-Set Enrichment Analysis (10,000 permutations over `stouffer`, `tailStrength`, `wilcoxon`, and `reporter`) on canonical stimulus-attributed pathways and keywords to assess directionality.
+  - **Topological Randomization & Opposite-State Comparison:** Evaluates activity-weighted centrality metrics (`in_degree`, `out_degree`, `all_degree`, `betweenness`, HITS `hub_score` and `authority_score`) against `n_random_networks` (default: `100`) sign-preserving directed edge-swapped randomized networks, benchmarks node degrees against the global PKN distribution to isolate context-specific non-hub mediators, and compares `+1` vs `-1` states via node/edge Jaccard similarity, sign-inversion rate, parsimony, and canonical `KISS1R -> GNAQ` activation.
+  - **PROGENy Footprints & Step 04 TF Stability Integration:** Scores the 14 **PROGENy** signaling pathways on Step 04-inherited stratified pseudobulk profiles (`High` vs `Low`) via `decoupler` (`ulm`, Welch's t-test + BH FDR, and 10,000 gene permutations), and cross-references active CARNIVAL TFs with `TF_Stability_*.csv` to verify sign concordance and cross-configuration robustness.
 
 ---
 
 ## 🔬 Scientific Methodology & Statistical Rigor
 
-Transcriptomic analysis of low-abundance GPCRs such as `KISS1R` in post-mortem human brain tissue poses major challenges related to zero-inflation and potential statistical circularity. The pipeline enforces four explicit methodological safeguards:
+Transcriptomic analysis of low-abundance GPCRs such as `KISS1R` in post-mortem human brain tissue poses major challenges related to zero-inflation, post-selection bias, and prior-knowledge hub bias. The pipeline enforces four explicit methodological safeguards:
 
-1. **Adaptive Stratification for Zero-Inflated Distributions:** In Step 06, if the fraction of subjects with zero `KISS1R` expression exceeds the configured threshold (`max_zero_fraction_for_median: 0.50`), the pipeline avoids a degenerate median split by classifying subjects with endogenous detection (`KISS1R > 0`) as `KISS1R-High` versus undetected subjects (`KISS1R = 0`, `KISS1R-Low`), complemented by continuous rank correlations across the entire cohort and an exploratory sub-split within detected subjects (`Detected-High` vs `Detected-Low`).
-2. ***A Priori* Pathway Panel Selection & Consensus Inheritance:** The primary **PROGENy** pathway panel is fixed *a priori* strictly based on overlap with active nodes in the CARNIVAL `KISS1R = +1` network, and Benjamini-Hochberg FDR correction is applied exclusively across this panel. Furthermore, Step 06 directly inherits the winning Decoupler consensus method combination selected in Step 04 from `step04_report.json` without re-optimizing on test data.
-3. **Circularity Prevention (`KISS1R` Exclusion):** Because `KISS1R` defines the grouping variable (`High` vs `Low`), it is programmatically excluded from `CARNIVAL_Subnetwork` aggregate scores as well as node and edge directional concordance metrics.
-4. **Distinction Between mRNA Abundance and Catalytic Flux:** The Step 06 report explicitly separates exploratory mRNA abundance checks on intermediate signaling nodes (kinases and effectors such as `GNAQ`, `HRAS`, `MAPK1`, `ABL1`, `PLK1`, whose activity is post-translationally regulated) from downstream transcriptional footprint scoring (**PROGENy**), clearly framing the evaluation as an *Internal Concordance Assessment*.
+1. **Consistent Stratification & Controlled TF Fallback:** Step 06 directly inherits subject stratification parameters (`min_cells_pseudobulk`, `stratification_mode`, `kiss1r_gene`, `gnaq_gene`, `proxy_genes`, `min_active_proxies`) from `step04.yml` without re-optimizing grouping thresholds. In Step 05, if strict primary-consensus FDR yields fewer than `min_tfs_for_carnival` PKN-mapped TFs, a transparent, pre-configured fallback (`primary_nominal`, `top_continuous`, or `none`) draws exclusively from the pre-specified primary consensus in `TF_Stability_*.csv`, while stripping Corneto boundary artifacts (`Unknown`, `_*`) and tagging biological roles (`Input`, `TF`, `Inferred_Mediator`).
+2. **PKN-Bounded Two-Step Pathway Inference (Liu et al., 2019):** Rather than testing against an inflated genome-wide background, Step 06 restricts Step 1 hypergeometric ORA strictly to the exact OmniPath PKN node universe exported by Step 05 (`OmniPath_PKN_Nodes.csv`), evaluating `Up` and `Down` CARNIVAL nodes separately across user-selected databases (`ora_databases`). Step 2 calibrates enrichment of stimulus-attributed pathways across 4 complementary statistics (`stouffer`, `tailStrength`, `wilcoxon`, `reporter`) using 10,000 permutations (and can be disabled via `--only-databases` for unbiased exploratory ORA).
+3. **Topological Null Modeling & Hub-Bias Control:** To distinguish biologically specific signaling mediators from generic high-degree hubs in OmniPath, Step 06 compares activity-weighted centrality metrics against 100 sign-preserving directed edge-swapped randomized networks and flags context-specific non-hub mediators falling below the 90th percentile of global PKN degree.
+4. **Multi-Granularity Transcriptional Footprints & Stability Auditing:** Rather than relying on mRNA abundance of post-translationally regulated intermediate kinases, Step 06 validates downstream signaling activity through **PROGENy** transcriptional footprints (`ulm` + Welch's t-test/FDR + 10,000 gene permutations) and integrates Step 04 `TF_Stability_*.csv` metrics (single-method concordance, combinatorial selection frequency, cross-threshold stability, and pure `KISS1R` significance) alongside `+1` vs `-1` Jaccard and parsimony comparisons.
 
 ---
 
@@ -120,32 +124,39 @@ Aggregates single-nucleus counts by subject and neuronal subtype and tests **PD 
 - `--sex-group {male,female,both}`: Select target sex cohorts for differential expression analysis.
 - `--combined`: When combined with `--sex-group both`, pools male and female subjects into a single pseudobulk (`ALL`) rather than analyzing them separately.
 
-### 4. Transcription Factor Consensus Optimization (Step 04)
-Stratifies subjects into `High` vs `Low` groups and searches for the optimal consensus combination of `decoupler` methods on **DoRothEA** regulons to export TF measurement vectors for CARNIVAL:
+### 4. Transcription Factor Consensus & Stability Audit (Step 04)
+Stratifies subjects into `High` vs `Low` groups, evaluates differential TF activity on a pre-specified `decoupler` consensus over **DoRothEA** regulons to export TF measurement vectors for CARNIVAL, and runs a multi-level stability audit (`TF_Stability_*.csv`) across individual methods, method combinations, and alternative stratification thresholds:
 ```bash
 ./script/run_step04_with_logs.sh --cohorts pd_male pd_female --stratification proxy --min-cells 20
 ```
 *Key flags:*
 - `--cohorts {control_male,control_female,pd_male,pd_female,male,female,all}`: Select one or more target cohorts.
-- `--stratification {proxy,kiss1r}`: Stratification strategy for `High` vs `Low` (`proxy` uses `KISS1R` or `GNAQ` + proxy markers; `kiss1r` uses `KISS1R > 0` only).
+- `--stratification {proxy,kiss1r}`: Stratification strategy for `High` vs `Low` (proxy uses `KISS1R` or `GNAQ` + proxy markers; `kiss1r` uses `KISS1R > 0` only).
 
 ### 5. Causal Signaling Network Reconstruction (Step 05)
-Automatically discovers Step 04 TF CSV outputs, retrieves the signed PKN from **OmniPath**, and solves **CARNIVAL** optimizations in parallel across target perturbation states:
+Automatically discovers Step 04 TF measurement and stability CSVs, retrieves the signed human PKN from **OmniPath** (exporting `OmniPath_PKN_Nodes.csv`), and solves **CARNIVAL** optimizations in parallel across target perturbation states:
 ```bash
 ./script/run_step05_with_logs.sh --perturbation-node KISS1R --target-states 1 -1 --top-tfs 50 --solver scipy --threads 3
 ```
 *Key flags:*
+- `--cohorts / --input-csvs`: Filter auto-discovered Step 04 cohorts (e.g., `PD_MALES`) or pass explicit `LABEL=path/to/file.csv` inputs.
 - `--perturbation-node`: Input perturbation gene symbol (default: `KISS1R`).
 - `--target-states`: Perturbation states to simulate (default: `1 -1`).
 - `--top-tfs`: Maximum number of top differential TFs included as outputs (default: `50`).
 - `--lambda-reg`: L1 regularization penalty for `CarnivalFlow` (default: `0.001`).
 - `--solver {scipy,gurobi,highs,cbc}` and `--threads`: Optimization solver backend and parallel worker thread count.
 
-### 6. Internal Validation on PROGENy Pathways and CARNIVAL Topology (Step 06)
-Performs statistical and transcriptomic concordance validation comparing `KISS1R-High` vs `KISS1R-Low` PD patients across *a priori* selected **PROGENy** pathways and evaluates directional concordance on reconstructed CARNIVAL nodes and edges:
+### 6. Multi-Level CARNIVAL Network & Pathway Validation (Step 06)
+Automatically discovers Step 05 CARNIVAL networks from `step05_report.json` and runs multi-database Two-Step ORA/EA, topological randomization against 100 null networks, opposite-state (`+1` vs `-1`) comparison, pseudobulk **PROGENy** footprint scoring, and Step 04 TF stability integration:
 ```bash
-./script/run_step06_with_logs.sh
+./script/run_step06_with_logs.sh --cohorts PD_MALES_PROXY --ora-databases kegg reactome
 ```
+*Key flags:*
+- `--cohorts`: Optional cohort filter matching Step 05 keys (e.g., `PD_MALES` or `PD_MALES_PROXY`).
+- `--ora-databases`: Pathway databases for Step 1 ORA (e.g., `kegg`, `reactome`, `hallmark`, `wikipathways`, `biocarta`, `pid`, `go_bp`, `go_mf`, `go_cc`, `progeny`).
+- `--attributed-pathways / --no-attributed-keywords`: Override explicit stimulus-attributed pathway names or disable automatic keyword-based attribution for Step 2 EA.
+- `--only-databases`: Run Step 1 ORA exclusively on the selected databases without attributed pathway names or keywords (skips Step 2 EA).
+- `--step04-config`: Path to `step04.yml` used to inherit pseudobulk stratification settings.
 
 ---
 
@@ -156,10 +167,10 @@ Upon completion, the pipeline produces:
 1. **Processed Datasets (`pipeline/data/processed/`):**
    - `full_dataset.h5ad` and `dataset_dopaminergic.h5ad` annotated with HMBA taxonomy and harmonized clinical metadata.
    - `step03_edger/`: Full EdgeR differential expression tables (`edgeR_<COHORT>_PDvsControl_<CELLTYPE>.csv`) and pre-ranked GSEA files (`webgestalt_data_<COHORT>_<CELLTYPE>.rnk`).
-   - `step04_carnival/`: Differential TF measurement tables (`TF_Measurements_CARNIVAL_<COHORT>_<MODE>.csv`).
-   - `step05_networks/`: Active causal subnetworks (`Carnival_Edges_*.csv` and `Carnival_Nodes_*.csv`) ready for direct import into **Cytoscape**.
-   - `step06_validation/`: 7 CSV tables per cohort containing subject stratification, pathway activity scores, differential statistics (`Welch` + `Mann-Whitney U` + `Hedges' g`), continuous rank correlations (`Spearman` + `Kendall`), and exploratory node/edge validation metrics.
+   - `step04_carnival/`: Primary consensus TF measurement tables (`TF_Measurements_CARNIVAL_<COHORT>_<MODE>.csv`) and multi-level stability audit tables (`TF_Stability_<COHORT>_<MODE>.csv`).
+   - `step05_networks/`: OmniPath PKN node universe and degree table (`OmniPath_PKN_Nodes.csv`), plus cleaned active causal subnetworks (`Carnival_Edges_*.csv` and role-annotated `Carnival_Nodes_*.csv`) ready for direct import into **Cytoscape**.
+   - `step06_validation/`: Per-cohort pseudobulk **PROGENy** footprint tables (`PROGENy_Footprints_<COHORT>.csv`), per-state Two-Step ORA tables (`CARNIVAL_ORA_TwoStep_<COHORT>_state_<STATE>.csv`), and topological/randomization centrality tables (`CARNIVAL_Topology_<COHORT>_state_<STATE>.csv`).
 2. **Visualizations (`pipeline/plots/`):**
-   - Regional cohort QC barplots, dopaminergic UMAPs, `KISS1R` expression dotplots, pseudobulk QC plots, Volcano plots and DEG summary barplots, Z-score pathway heatmaps ordered by `KISS1R`, $\Delta\text{Activity}$ forest plots with 95% confidence intervals, and continuous regression scatterplots.
+   - Regional cohort QC barplots, dopaminergic UMAPs, `KISS1R` expression dotplots, age/sex distribution barplots, pseudobulk QC plots, Volcano plots, and DEG summary barplots.
 3. **Traceability Reports & Logs (`pipeline/reports/` & `pipeline/run_logs/`):**
-   - `step01_report.json` – `step06_report.json` recording resolved parameters, filtering counts, statistical test outcomes, and output artifact paths alongside complete execution logs.
+   - `step01_report.json` – `step06_report.json` recording resolved parameters, filtering counts, statistical test outcomes (including Step 06 Two-Step EA, topological null comparisons, `+1` vs `-1` Jaccard/parsimony metrics, and Step 04 TF stability integration), and output artifact paths alongside complete execution logs.

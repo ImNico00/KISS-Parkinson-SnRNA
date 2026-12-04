@@ -16,7 +16,7 @@ step04:
   stability_proxy_thresholds: [18, 19, 20, 21]
   dorothea_levels: ["A", "B", "C"]
   # Pre-specified primary consensus (use ["viper", "gsea", "mlm"], ["ulm", "mlm", "viper"], or ["all"])
-  primary_consensus_methods: ["viper", "gsea", "mlm"]
+  primary_consensus_methods: ["all"]
   decoupler_methods: ["ulm", "waggr", "viper", "aucell", "gsea", "gsva", "mlm", "zscore"]
   run_stability_audit: true
   min_combo_size: 3
